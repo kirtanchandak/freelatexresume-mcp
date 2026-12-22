@@ -11,10 +11,12 @@ import {
   buildTailorDraftSystemPrompt,
   buildTailorGenerateSystemPrompt,
   type ChatMode,
+  type ResumeSelection,
 } from "@/lib/aiHelpers";
 import {
   buildCreateResumeFileTool,
   buildPatchResumeTool,
+  buildReplaceSelectionTool,
   type EditOperation,
   type ProposedFile,
 } from "@/lib/aiTools";
@@ -28,8 +30,9 @@ interface ChatRequestBody {
   /** Present only for anonymous users, whose keys live in their browser. */
   apiKey?: string;
   baseUrl?: string;
-  mode?: ChatMode;
+  mode?: ChatMode | "connection-test";
   latexSource?: string;
+  selection?: ResumeSelection;
   jobDescription?: string;
   bullets?: string;
 }
@@ -94,9 +97,16 @@ function toAgentMessage(role: "user" | "assistant", text: string): AgentMessage 
 
 export async function POST(req: NextRequest) {
   const body = (await req.json()) as ChatRequestBody;
-  const mode: ChatMode = body.mode ?? "chat";
+  const mode = body.mode ?? "chat";
   const provider = body.provider || "openai";
   const latexSource = body.latexSource ?? "";
+  if (typeof latexSource !== "string") return jsonError("Invalid resume source.", 400);
+  const selection = mode === "chat" ? body.selection : undefined;
+  if (selection && (!Number.isInteger(selection.from) || !Number.isInteger(selection.to) ||
+    selection.from < 0 || selection.to <= selection.from || selection.to > latexSource.length ||
+    !latexSource.slice(selection.from, selection.to).trim())) {
+    return jsonError("Select resume text before requesting a rewrite.", 400);
+  }
 
   const history = (body.messages ?? []).filter(
     (m): m is { role: "user" | "assistant"; content: string } =>
@@ -107,7 +117,7 @@ export async function POST(req: NextRequest) {
     return jsonError("messages must end with a user message", 400);
   }
   if (!body.model) return jsonError("model is required", 400);
-  if (mode !== "chat" && !body.jobDescription?.trim()) {
+  if ((mode === "tailor-draft" || mode === "tailor-generate") && !body.jobDescription?.trim()) {
     return jsonError("jobDescription is required", 400);
   }
 
@@ -133,15 +143,19 @@ export async function POST(req: NextRequest) {
 
   let systemPrompt: string;
   let tools: AgentTool[];
-  if (mode === "tailor-draft") {
+  if (mode === "connection-test") {
+    systemPrompt = "Reply briefly to confirm that the API connection works.";
+    tools = [];
+  } else if (mode === "tailor-draft") {
     systemPrompt = buildTailorDraftSystemPrompt(latexSource, body.jobDescription!);
     tools = [];
   } else if (mode === "tailor-generate") {
     systemPrompt = buildTailorGenerateSystemPrompt(latexSource, body.jobDescription!, body.bullets ?? "");
     tools = [buildCreateResumeFileTool(toolState) as AgentTool];
   } else {
-    systemPrompt = buildChatSystemPrompt(latexSource);
-    tools = [buildPatchResumeTool(toolState) as AgentTool];
+    systemPrompt = buildChatSystemPrompt(latexSource, selection);
+    const editTool = selection ? buildReplaceSelectionTool(toolState, selection) : buildPatchResumeTool(toolState);
+    tools = [editTool as AgentTool];
   }
 
   let agent: Agent;
@@ -159,6 +173,21 @@ export async function POST(req: NextRequest) {
     });
   } catch (err) {
     return jsonError(err instanceof Error ? err.message : "Failed to start the AI agent", 400);
+  }
+
+  if (mode === "connection-test") {
+    const onAbort = () => agent.abort("client_cancelled");
+    req.signal.addEventListener("abort", onAbort, { once: true });
+    try {
+      const result = await agent.run("Reply with OK.");
+      return result.status === "completed"
+        ? Response.json({ ok: true })
+        : jsonError(result.error?.message || "The provider did not complete the test.", 502);
+    } catch (error) {
+      return jsonError(error instanceof Error ? error.message : "Could not connect to the provider.", 502);
+    } finally {
+      req.signal.removeEventListener("abort", onAbort);
+    }
   }
 
   const encoder = new TextEncoder();

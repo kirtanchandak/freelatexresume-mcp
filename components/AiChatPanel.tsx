@@ -1,17 +1,40 @@
 "use client";
 
-import { useState, useRef, useEffect, useCallback } from "react";
-import { applyEdits, type ChatMode, type EditOperation } from "@/lib/aiHelpers";
-import { getProvider, getProviderName } from "@/lib/aiProviders";
+import { useState, useRef, useEffect, useLayoutEffect, useCallback } from "react";
+import Markdown from "react-markdown";
+import type { ChatMode, EditOperation, ResumeSelection } from "@/lib/aiHelpers";
+import { getProviderName } from "@/lib/aiProviders";
 import { useApiKeys } from "./ApiKeysContext";
 
-interface Message {
+export interface ChatMessage {
   role: "user" | "assistant";
   content: string;
-  status?: "thinking" | "streaming" | "pending_approval" | "applying" | "compiling" | "done" | "dismissed" | "error";
+  fileId?: string;
+  status?: "waiting" | "streaming" | "pending_approval" | "compiling" | "done" | "reverting" | "reverted" | "dismissed" | "error" | "stopped";
   activity?: string;
-  editsApplied?: number;
-  pendingEdits?: EditOperation[];
+  applied?: AppliedEdit;
+  proposal?: EditProposal;
+  applyError?: string;
+}
+
+export interface AppliedEdit {
+  fileId: string;
+  filename: string;
+  before: string;
+  after: string;
+}
+
+export interface EditProposal {
+  fileId: string;
+  filename: string;
+  source: string;
+  edits: EditOperation[];
+}
+
+export interface SelectionContext {
+  fileId: string;
+  source: string;
+  range: ResumeSelection;
 }
 
 interface ProposedFile {
@@ -31,43 +54,75 @@ interface ToolEvent {
 }
 
 interface AiChatPanelProps {
+  isOpen: boolean;
   latexSource: string;
-  onLatexChange: (newLatex: string) => void;
-  onCompile: () => void | Promise<void>;
+  fileId: string;
+  filename: string;
+  selection: SelectionContext | null;
+  onClearSelection: () => void;
+  onApply: (proposal: EditProposal) => Promise<AppliedEdit>;
+  onUndo: (edit: AppliedEdit) => Promise<void>;
   onCreateFile: (name: string, content: string) => void;
   onClose: () => void;
+  messages: ChatMessage[];
+  setMessages: React.Dispatch<React.SetStateAction<ChatMessage[]>>;
 }
 
 type Tab = "chat" | "tailor";
 type TailorStage = "input" | "drafting" | "drafted" | "generating" | "ready" | "created";
 
 function toolActivity(event: ToolEvent): string {
-  const label = event.name === "create_resume_file" ? "Creating tailored resume" : "Editing resume";
+  const label = event.name === "create_resume_file" ? "Drafting a new file" : "Staging resume changes";
   if (event.status === "started") return `${label}...`;
-  if (event.status === "error") return `${label} failed, retrying: ${event.error ?? ""}`;
-  return `${label} done`;
+  if (event.status === "error") return event.error || "The tool could not stage this change.";
+  return "Change staged";
 }
 
 function Spinner({ color }: { color: string }) {
-  return <div className={`h-3 w-3 animate-spin rounded-full border-2 border-zinc-600 ${color}`} />;
+  return <span aria-hidden="true" className={`h-3.5 w-3.5 shrink-0 motion-safe:animate-spin rounded-full border-2 studio-border ${color}`} />;
+}
+
+const undoCommand = /^(?:please\s+)?(?:undo|revert)(?:\s+(?:that|(?:the |your |my )?(?:last |previous )?(?:edit|change|changes|edits)))?[.!]?$/i;
+
+function AssistantText({ text }: { text: string }) {
+  return (
+    <div className="break-words [&_a]:underline [&_code]:rounded [&_code]:bg-black/25 [&_code]:px-1 [&_li+li]:mt-1 [&_ol]:list-decimal [&_ol]:pl-5 [&_p+p]:mt-2 [&_pre]:overflow-x-auto [&_pre]:rounded [&_pre]:bg-black/25 [&_pre]:p-2 [&_strong]:font-semibold  [&_ul]:list-disc [&_ul]:pl-5 [&>*+*]:mt-2">
+      <Markdown skipHtml disallowedElements={["img"]}>{text}</Markdown>
+    </div>
+  );
 }
 
 export default function AiChatPanel({
+  isOpen,
   latexSource,
-  onLatexChange,
-  onCompile,
+  fileId,
+  filename,
+  selection,
+  onClearSelection,
+  onApply,
+  onUndo,
   onCreateFile,
   onClose,
+  messages,
+  setMessages,
 }: AiChatPanelProps) {
-  const { savedKeys, loaded: keysLoaded, keysInBrowser, getBrowserKey, openSettings } = useApiKeys();
+  const { savedKeys, loaded: keysLoaded, keysInBrowser, getBrowserKey, openSettings, preferences, activeMethod: method, activeProvider, activeModel } = useApiKeys();
 
   const [tab, setTab] = useState<Tab>("chat");
-  const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState("");
   const [isStreaming, setIsStreaming] = useState(false);
-  const [preferredProvider, setPreferredProvider] = useState<string | null>(null);
-  const [modelByProvider, setModelByProvider] = useState<Record<string, string>>({});
   const [error, setError] = useState<string | null>(null);
+  const [handoff, setHandoff] = useState<{
+    selection: SelectionContext | null;
+    instruction?: string;
+    replacement?: string;
+    status?: string;
+    manualPrompt?: string;
+  }>({ selection: null });
+  const handoffFields = handoff.selection === selection ? handoff : { selection };
+  const replacement = handoffFields.replacement ?? "";
+  const updateHandoff = (fields: Partial<typeof handoff>) =>
+    setHandoff(previous => ({ ...(previous.selection === selection ? previous : { selection }), ...fields }));
 
   const [jobDescription, setJobDescription] = useState("");
   const [draftBullets, setDraftBullets] = useState("");
@@ -77,29 +132,25 @@ export default function AiChatPanel({
   const [pendingTailorFile, setPendingTailorFile] = useState<ProposedFile | null>(null);
   const [tailorError, setTailorError] = useState<string | null>(null);
 
-  const messagesEndRef = useRef<HTMLDivElement>(null);
+  const messagesRef = useRef<HTMLDivElement>(null);
+  const followMessages = useRef(true);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const abortRef = useRef<AbortController | null>(null);
-  const onCompileRef = useRef(onCompile);
-  useEffect(() => { onCompileRef.current = onCompile; }, [onCompile]);
+  const changingResume = useRef(false);
+  const validSelection = selection?.fileId === fileId && selection.source === latexSource ? selection.range : undefined;
+  const selectedText = validSelection ? latexSource.slice(validSelection.from, validSelection.to) : "";
 
   const hasKeys = savedKeys.length > 0;
-  const activeProvider = savedKeys.some((k) => k.provider === preferredProvider)
-    ? preferredProvider!
-    : savedKeys[0]?.provider ?? "";
-  const activeModel = modelByProvider[activeProvider] ?? getProvider(activeProvider)?.models[0] ?? "";
-  const setActiveModel = (model: string) =>
-    setModelByProvider((prev) => ({ ...prev, [activeProvider]: model }));
+  useEffect(() => () => abortRef.current?.abort(), []);
 
-  // Auto-scroll
-  useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages]);
+  useLayoutEffect(() => {
+    const list = messagesRef.current;
+    if (isOpen && list && followMessages.current) list.scrollTop = list.scrollHeight;
+  }, [messages, isOpen, tab, method]);
 
-  // Focus input
   useEffect(() => {
-    inputRef.current?.focus();
-  }, [hasKeys, tab]);
+    if (isOpen) inputRef.current?.focus({ preventScroll: true });
+  }, [isOpen, hasKeys, method, tab]);
 
   /** Streams one agent run. Resolves with the final text and whatever the tools staged. */
   const sendToAi = useCallback(async (
@@ -108,6 +159,7 @@ export default function AiChatPanel({
       messages: { role: "user" | "assistant"; content: string }[];
       jobDescription?: string;
       bullets?: string;
+      selection?: ResumeSelection;
     },
     handlers: { onText?: (text: string) => void; onTool?: (event: ToolEvent) => void } = {}
   ): Promise<{ text: string; proposal: AiProposal | null }> => {
@@ -142,6 +194,7 @@ export default function AiChatPanel({
     let buffer = "";
     let proposal: AiProposal | null = null;
     let streamError: string | null = null;
+    let finished = false;
 
     while (true) {
       const { done, value } = await reader.read();
@@ -153,7 +206,10 @@ export default function AiChatPanel({
       for (const line of lines) {
         if (!line.startsWith("data: ")) continue;
         const data = line.slice(6);
-        if (data === "[DONE]") continue;
+        if (data === "[DONE]") {
+          finished = true;
+          continue;
+        }
         try {
           const parsed = JSON.parse(data);
           const delta = parsed.choices?.[0]?.delta?.content;
@@ -174,6 +230,7 @@ export default function AiChatPanel({
     }
 
     if (streamError) throw new Error(streamError);
+    if (!finished) throw new Error("The response was interrupted. Try sending your request again.");
     return { text, proposal };
   }, [keysInBrowser, getBrowserKey, activeProvider, activeModel, latexSource]);
 
@@ -182,18 +239,54 @@ export default function AiChatPanel({
     abortRef.current = null;
   };
 
-  const handleSend = useCallback(async () => {
-    if (!input.trim() || isStreaming) return;
+  const latestApplied = messages.findLastIndex(message =>
+    message.status === "done" && message.applied?.fileId === fileId && message.applied.after === latexSource
+  );
+  const isCheckingEdit = messages.some(message => message.status === "compiling" || message.status === "reverting");
+  const canSend = input.trim() && fileId && (!selection || validSelection || undoCommand.test(input.trim())) && !isCheckingEdit;
 
-    const userMessage: Message = { role: "user", content: input.trim() };
+  const handleUndo = useCallback(async () => {
+    const edit = messages[latestApplied]?.applied;
+    if (changingResume.current) return;
+    if (!edit) {
+      setError("There’s no AI edit to undo in the current version of this file.");
+      return;
+    }
+    changingResume.current = true;
+    setError(null);
+    const update = (patch: Partial<ChatMessage>) =>
+      setMessages(previous => previous.map((message, index) => index === latestApplied ? { ...message, ...patch } : message));
+    update({ status: "reverting", applyError: undefined });
+    try {
+      await onUndo(edit);
+      update({ status: "reverted", applied: undefined });
+    } catch (err) {
+      update({ status: "done", applyError: err instanceof Error ? err.message : "Could not undo the edit." });
+    } finally {
+      changingResume.current = false;
+    }
+  }, [latestApplied, messages, onUndo, setMessages]);
+
+  const handleSend = useCallback(async (prompt = input) => {
+    const content = prompt.trim();
+    if (!content || abortRef.current || changingResume.current || !fileId) return;
+    if (undoCommand.test(content)) {
+      setInput("");
+      await handleUndo();
+      return;
+    }
+    if (selection && !validSelection) return;
+
+    const userMessage: ChatMessage = { role: "user", content, fileId };
     const newMessages = [...messages, userMessage];
     const assistantIdx = newMessages.length;
-    setMessages([...newMessages, { role: "assistant", content: "", status: "thinking" }]);
+    followMessages.current = true;
+    setMessages([...newMessages, { role: "assistant", content: "", status: "waiting", fileId }]);
     setInput("");
     setIsStreaming(true);
     setError(null);
 
-    const updateAssistant = (patch: Partial<Message>) => {
+    const updateAssistant = (patch: Partial<ChatMessage>) => {
       setMessages(prev => {
         const updated = [...prev];
         updated[assistantIdx] = { ...updated[assistantIdx], ...patch };
@@ -201,28 +294,46 @@ export default function AiChatPanel({
       });
     };
 
+    let toolFailed = false;
     try {
       const { text, proposal } = await sendToAi(
         {
           mode: "chat",
+          selection: validSelection,
           messages: newMessages
-            .filter(m => m.content.trim() && m.status !== "error")
+            .filter(m => m.fileId === fileId && m.content.trim() && m.status !== "error" && m.status !== "stopped")
             .map(m => ({ role: m.role, content: m.content })),
         },
         {
           onText: (t) => updateAssistant({ content: t, status: "streaming" }),
-          onTool: (event) => updateAssistant({ activity: toolActivity(event) }),
+          onTool: (event) => {
+            toolFailed ||= event.status === "error";
+            updateAssistant({ activity: event.status === "started" ? "Preparing changes…" : undefined });
+          },
         }
       );
 
       const edits = proposal?.edits ?? [];
       updateAssistant(
         edits.length > 0
-          ? { content: text || "Proposed changes ready.", status: "pending_approval", pendingEdits: edits, activity: undefined }
-          : { content: text, status: "done", activity: undefined }
+          ? {
+              content: text || "Proposed changes ready.",
+              status: "pending_approval",
+              proposal: { fileId, filename, source: latexSource, edits },
+              activity: undefined,
+            }
+          : {
+              content: toolFailed ? "I couldn’t stage that edit. Select the text you want to change and try again."
+                : text || "The model returned an empty response. Try again or change the model.",
+              status: "done",
+              activity: undefined,
+            }
       );
     } catch (err) {
-      if (err instanceof Error && err.name === "AbortError") return;
+      if (err instanceof Error && err.name === "AbortError") {
+        updateAssistant({ status: "stopped", activity: undefined });
+        return;
+      }
       const msg = err instanceof Error ? err.message : "Failed to get response";
       setError(msg);
       setMessages(prev => {
@@ -235,77 +346,47 @@ export default function AiChatPanel({
     } finally {
       finishRequest();
     }
-  }, [input, isStreaming, messages, sendToAi]);
+  }, [input, fileId, filename, handleUndo, latexSource, messages, selection, sendToAi, setMessages, validSelection]);
 
   const handleStop = () => {
     abortRef.current?.abort();
-    finishRequest();
     setTailorStage(stage => (stage === "drafting" ? "input" : stage === "generating" ? "drafted" : stage));
     setTailorActivity(null);
   };
 
   const handleApprove = useCallback(async (msgIdx: number) => {
-    const msg = messages[msgIdx];
-    if (!msg?.pendingEdits) return;
-
-    setMessages(prev => {
-      const updated = [...prev];
-      updated[msgIdx] = { ...updated[msgIdx], status: "applying" };
-      return updated;
-    });
-
-    const { result, applied, failed } = applyEdits(latexSource, msg.pendingEdits);
-
-    if (applied === 0) {
-      setMessages(prev => {
-        const updated = [...prev];
-        updated[msgIdx] = {
-          role: "assistant",
-          content: "Couldn't match these edits to the current source. The resume changed since this suggestion was made.",
-          status: "error",
-        };
-        return updated;
-      });
-      return;
+    const proposal = messages[msgIdx]?.proposal;
+    if (!proposal || changingResume.current) return;
+    changingResume.current = true;
+    const update = (patch: Partial<ChatMessage>) =>
+      setMessages(previous => previous.map((message, index) => index === msgIdx ? { ...message, ...patch } : message));
+    update({ status: "compiling", applyError: undefined });
+    try {
+      const applied = await onApply(proposal);
+      update({ status: "done", applied });
+    } catch (err) {
+      update({ status: "pending_approval", applyError: err instanceof Error ? err.message : "Could not apply changes." });
+    } finally {
+      changingResume.current = false;
     }
-
-    onLatexChange(result);
-    let statusMsg = msg.content || "Changes applied.";
-    if (failed > 0) statusMsg += `\n\n${failed} edit(s) no longer matched the source and were skipped.`;
-    setMessages(prev => {
-      const updated = [...prev];
-      updated[msgIdx] = { role: "assistant", content: statusMsg, status: "compiling", editsApplied: applied };
-      return updated;
-    });
-
-    // Let the editor commit the new source before compiling it.
-    await new Promise(r => setTimeout(r, 300));
-    await onCompileRef.current();
-
-    setMessages(prev => {
-      const updated = [...prev];
-      updated[msgIdx] = { ...updated[msgIdx], status: "done" };
-      return updated;
-    });
-  }, [messages, latexSource, onLatexChange]);
+  }, [messages, onApply, setMessages]);
 
   const handleDismiss = useCallback((msgIdx: number) => {
     setMessages(prev => {
       const updated = [...prev];
       updated[msgIdx] = {
         ...updated[msgIdx],
-        content: (updated[msgIdx].content || "") + "\n\nChanges dismissed.",
         status: "dismissed",
-        pendingEdits: undefined,
+        proposal: undefined,
       };
       return updated;
     });
-  }, []);
+  }, [setMessages]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === "Enter" && !e.shiftKey) {
+    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
-      handleSend();
+      void handleSend();
     }
   };
 
@@ -386,204 +467,200 @@ export default function AiChatPanel({
     setTailorStage("input");
   };
 
-  if (!hasKeys) {
-    return (
-      <div className="flex h-full flex-col">
-        <div className="flex items-center justify-between border-b border-zinc-700 px-3 py-2">
-          <span className="text-xs font-semibold text-zinc-300">AI</span>
-          <button onClick={onClose} className="text-xs text-zinc-500 hover:text-zinc-300">Close</button>
-        </div>
-        <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
-          {keysLoaded && (
-            <>
-              <p className="text-xs text-zinc-400">
-                Add your own API key to use AI chat and resume tailoring. No account needed.
-              </p>
-              <button
-                onClick={openSettings}
-                className="rounded-md bg-green-600 px-3 py-2 text-xs font-semibold text-white hover:bg-green-500 transition-colors"
-              >
-                Add an API key
-              </button>
-              <p className="text-[10px] text-zinc-600">You can manage keys anytime under Settings in the profile menu.</p>
-            </>
-          )}
-        </div>
-      </div>
-    );
-  }
+  const copySubscriptionPrompt = async () => {
+    const instruction = handoffFields.instruction?.trim() || "Improve this bullet for clarity and impact.";
+    const prompt = [
+      "Rewrite the selected text from my LaTeX resume according to my request.",
+      "Preserve the facts and any LaTeX commands in the selection. Return only the replacement LaTeX in one code block, ready to paste back.",
+      `Request: ${instruction}`,
+      "Selected LaTeX:",
+      selectedText,
+    ].join("\n\n");
+    try {
+      await navigator.clipboard.writeText(prompt);
+      updateHandoff({ status: `Prompt copied. Paste it into ${preferences.subscription}.`, manualPrompt: "" });
+    } catch {
+      updateHandoff({ status: "Clipboard access failed. Select and copy the prompt below.", manualPrompt: prompt });
+    }
+  };
 
-  const modelSuggestions = getProvider(activeProvider)?.models ?? [];
+  const reviewReplacement = () => {
+    if (!validSelection) return;
+    const fenced = replacement.trim().match(/^```(?:latex|tex)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/i);
+    const replace = fenced?.[1] ?? replacement;
+    if (!replace.trim() || replace === selectedText) {
+      updateHandoff({ status: "Paste a rewritten version of the selected text." });
+      return;
+    }
+    followMessages.current = true;
+    setMessages(previous => [...previous, {
+      role: "assistant",
+      content: "Review the rewrite from your AI chat.",
+      status: "pending_approval",
+      proposal: {
+        fileId,
+        filename,
+        source: latexSource,
+        edits: [{ from: validSelection.from, find: selectedText, replace }],
+      },
+    }]);
+    onClearSelection();
+  };
 
-  // Main chat view
+  const providerLabel = method === "api" ? getProviderName(activeProvider) : `${preferences.subscription} handoff`;
   return (
-    <div className="flex h-full flex-col">
-      {/* Header */}
-      <div className="flex items-center justify-between border-b border-zinc-700 px-3 py-2">
-        <div className="flex items-center gap-2">
-          <svg className="h-3.5 w-3.5 text-green-400" viewBox="0 0 24 24" fill="currentColor">
-            <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-2 15l-5-5 1.41-1.41L10 14.17l7.59-7.59L19 8l-9 9z" />
-          </svg>
-          <span className="text-xs font-semibold text-zinc-300">AI</span>
+    <div className="studio-chat flex h-full min-h-0 flex-col">
+      <header className="studio-chat-header">
+        <div>
+          <h2>Assistant</h2>
+          <p>{filename.replace(/\.tex$/i, "")}{providerLabel ? ` · ${providerLabel}` : ""}</p>
         </div>
-        <div className="flex items-center gap-1">
-          {/* Provider selector */}
-          <select
-            value={activeProvider}
-            onChange={(e) => setPreferredProvider(e.target.value)}
-            className="rounded border border-zinc-700 bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400 focus:outline-none max-w-[80px]"
-          >
-            {savedKeys.map((k) => (
-              <option key={k.provider} value={k.provider}>{getProviderName(k.provider)}</option>
-            ))}
-          </select>
-          {/* Model: pick a suggestion or type any model id */}
-          <input
-            list="ai-model-options"
-            value={activeModel}
-            onChange={(e) => setActiveModel(e.target.value)}
-            placeholder="model id"
-            title="Model ID"
-            className="w-[100px] rounded border border-zinc-700 bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400 placeholder:text-zinc-600 focus:outline-none"
-          />
-          <datalist id="ai-model-options">
-            {modelSuggestions.map((m) => <option key={m} value={m} />)}
-          </datalist>
-          <button
-            onClick={openSettings}
-            title="Manage API keys (Settings)"
-            className="flex h-6 w-6 items-center justify-center rounded text-zinc-500 hover:bg-zinc-700 hover:text-zinc-300"
-          >
-            <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2}>
-              <path d="M12.22 2h-.44a2 2 0 00-2 2v.18a2 2 0 01-1 1.73l-.43.25a2 2 0 01-2 0l-.15-.08a2 2 0 00-2.73.73l-.22.38a2 2 0 00.73 2.73l.15.1a2 2 0 011 1.72v.51a2 2 0 01-1 1.74l-.15.09a2 2 0 00-.73 2.73l.22.38a2 2 0 002.73.73l.15-.08a2 2 0 012 0l.43.25a2 2 0 011 1.73V20a2 2 0 002 2h.44a2 2 0 002-2v-.18a2 2 0 011-1.73l.43-.25a2 2 0 012 0l.15.08a2 2 0 002.73-.73l.22-.39a2 2 0 00-.73-2.73l-.15-.08a2 2 0 01-1-1.74v-.5a2 2 0 011-1.74l.15-.09a2 2 0 00.73-2.73l-.22-.38a2 2 0 00-2.73-.73l-.15.08a2 2 0 01-2 0l-.43-.25a2 2 0 01-1-1.73V4a2 2 0 00-2-2z" />
-              <circle cx="12" cy="12" r="3" />
-            </svg>
-          </button>
-          <button
-            onClick={onClose}
-            className="flex h-6 w-6 items-center justify-center rounded text-zinc-500 hover:bg-zinc-700 hover:text-zinc-300"
-          >
-            <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2}>
-              <path d="M18 6L6 18M6 6l12 12" />
-            </svg>
-          </button>
+        <button aria-label="Close assistant" onClick={onClose} className="studio-icon-button">×</button>
+      </header>
+      {selection && (
+        <div className="flex items-start gap-2 border-b studio-border px-3 py-2 text-xs">
+          <div className="min-w-0 flex-1">
+            <p className="font-medium studio-ink">{validSelection ? `Selection in ${filename}` : "Selection changed. Select the text again."}</p>
+            {validSelection && <p className="truncate studio-muted" title={selectedText}>{selectedText}</p>}
+          </div>
+          <button aria-label="Remove selection" onClick={onClearSelection} className="studio-muted studio-soft-hover">✕</button>
         </div>
-      </div>
-
-      {/* Section tabs */}
-      <div className="flex border-b border-zinc-700 px-2">
-        {([["chat", "Chat"], ["tailor", "Tailor for Job"]] as const).map(([id, label]) => (
+      )}
+      {method === "api" && !hasKeys ? (
+        <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center text-sm studio-ink">
+          <p>{keysLoaded ? "Connect a provider to chat and edit inside FreeLaTeX." : "Loading providers…"}</p>
+          {keysLoaded && <button onClick={openSettings} className="rounded studio-action px-3 py-2 font-semibold studio-action-label">Add an API key</button>}
+        </div>
+      ) : (
+      <>
+      {method === "api" && <div className="flex border-b studio-border px-2">
+        {([["chat", "Chat"], ["tailor", "Tailor to a job"]] as const).map(([id, label]) => (
           <button
             key={id}
             onClick={() => setTab(id)}
             className={`px-3 py-1.5 text-[11px] font-medium border-b-2 -mb-px transition-colors ${
-              tab === id ? "border-green-400 text-zinc-200" : "border-transparent text-zinc-500 hover:text-zinc-300"
+              tab === id ? "studio-selected-line studio-ink" : "border-transparent studio-muted studio-soft-hover"
             }`}
           >
             {label}
           </button>
         ))}
-      </div>
+      </div>}
 
-      {tab === "chat" ? (
+      {tab === "chat" || method === "subscription" ? (
         <>
           {/* Messages */}
-          <div className="flex-1 overflow-y-auto p-3 space-y-3">
-            {messages.length === 0 && !isStreaming && (
+          <div
+            ref={messagesRef}
+            onScroll={event => {
+              const list = event.currentTarget;
+              followMessages.current = list.scrollHeight - list.clientHeight - list.scrollTop < 64;
+            }}
+            className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain px-4 py-4"
+          >
+            {method === "api" && messages.length === 0 && !isStreaming && (
               <div className="flex flex-col items-center justify-center h-full gap-2 text-center">
                 <svg className="h-8 w-8 text-zinc-700" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.5}>
                   <path d="M9.813 15.904L9 18.75l-.813-2.846a4.5 4.5 0 00-3.09-3.09L2.25 12l2.846-.813a4.5 4.5 0 003.09-3.09L9 5.25l.813 2.846a4.5 4.5 0 003.09 3.09L15.75 12l-2.846.813a4.5 4.5 0 00-3.09 3.09zM18.259 8.715L18 9.75l-.259-1.035a3.375 3.375 0 00-2.455-2.456L14.25 6l1.036-.259a3.375 3.375 0 002.455-2.456L18 2.25l.259 1.035a3.375 3.375 0 002.455 2.456L21.75 6l-1.036.259a3.375 3.375 0 00-2.455 2.456zM16.894 20.567L16.5 21.75l-.394-1.183a2.25 2.25 0 00-1.423-1.423L13.5 18.75l1.183-.394a2.25 2.25 0 001.423-1.423l.394-1.183.394 1.183a2.25 2.25 0 001.423 1.423l1.183.394-1.183.394a2.25 2.25 0 00-1.423 1.423z" />
                 </svg>
-                <p className="text-xs text-zinc-500">Ask AI to edit your resume</p>
-                <p className="text-[10px] text-zinc-600">Try: &quot;Change my email to ...&quot;</p>
+                <p className="text-sm studio-ink">What would you like to improve?</p>
+                {validSelection && (
+                  <button onClick={() => void handleSend("Improve this bullet for clarity and impact.")} className="rounded studio-tint px-3 py-1.5 text-xs studio-action-label">
+                    Improve this bullet
+                  </button>
+                )}
               </div>
             )}
-            {messages.map((msg, i) => (
+            {messages.map((msg, i) => {
+              const progress = msg.status === "reverting" ? "Restoring original…"
+                : msg.activity || (msg.status === "waiting" ? "Waiting for a reply…" : null);
+              return (
               <div key={i} className={`flex ${msg.role === "user" ? "justify-end" : "justify-start"}`}>
                 <div
-                  className={`max-w-[90%] rounded-lg px-3 py-2 text-xs leading-relaxed ${
+                  className={`min-w-0 ${msg.role === "assistant" ? "w-full" : "max-w-[88%]"} rounded-xl px-3.5 py-3 text-sm leading-relaxed ${
                     msg.role === "user"
-                      ? "bg-green-600/20 text-green-100"
-                      : "bg-zinc-800 text-zinc-300"
+                      ? "studio-tint studio-ink"
+                      : "border studio-border studio-card-fill studio-ink"
                   }`}
                 >
-                  {/* Status indicator for assistant messages */}
-                  {msg.role === "assistant" && msg.status && ["thinking", "streaming", "applying", "compiling"].includes(msg.status) && (
-                    <div className="flex items-center gap-2 mb-2 pb-2 border-b border-zinc-700/50">
-                      {msg.status === "thinking" && (
-                        <><Spinner color="border-t-purple-400" /><span className="text-[10px] text-purple-400 font-medium">Thinking...</span></>
-                      )}
-                      {msg.status === "streaming" && (
-                        <><Spinner color="border-t-blue-400" /><span className="text-[10px] text-blue-400 font-medium">Generating response...</span></>
-                      )}
-                      {msg.status === "applying" && (
-                        <><Spinner color="border-t-yellow-400" /><span className="text-[10px] text-yellow-400 font-medium">Applying edits...</span></>
-                      )}
-                      {msg.status === "compiling" && (
-                        <><Spinner color="border-t-green-400" /><span className="text-[10px] text-green-400 font-medium">Recompiling PDF...</span></>
+                  {msg.content && (msg.role === "assistant"
+                    ? <AssistantText text={msg.content} />
+                    : <p className="whitespace-pre-wrap break-words">{msg.content}</p>)}
+                  {progress && (
+                    <p role="status" className={`flex items-center gap-2 text-xs studio-muted ${msg.content ? "mt-2" : ""}`}>
+                      <Spinner color="studio-spinner" />{progress}
+                    </p>
+                  )}
+                  {msg.status === "stopped" && <p className="text-xs studio-muted">Response stopped</p>}
+                  {msg.status === "dismissed" && <p className="mt-2 text-xs studio-muted">Changes dismissed</p>}
+                  {msg.status === "reverted" && <p role="status" className="mt-2 text-xs studio-accent">Original restored</p>}
+
+                  {msg.status === "done" && msg.applied && (
+                    <div className="mt-3 flex items-center justify-between gap-2 border-t studio-border pt-2 text-xs">
+                      <span className="studio-accent">Applied to {msg.applied.filename}</span>
+                      {i === latestApplied && (
+                        <button onClick={() => void handleUndo()} disabled={isCheckingEdit || isStreaming}
+                          className="rounded-md px-2 py-1 font-medium studio-ink studio-soft-hover disabled:opacity-50">
+                          Undo
+                        </button>
                       )}
                     </div>
                   )}
-                  {msg.activity && (
-                    <p className="mb-1.5 text-[10px] text-zinc-500 break-words">{msg.activity}</p>
-                  )}
 
-                  {/* Content */}
-                  {msg.content ? (
-                    <pre className="whitespace-pre-wrap font-sans break-words">{msg.content}</pre>
-                  ) : msg.status === "thinking" ? (
-                    <div className="flex gap-1 py-1">
-                      <div className="h-1.5 w-1.5 rounded-full bg-purple-500 animate-bounce" style={{ animationDelay: "0ms" }} />
-                      <div className="h-1.5 w-1.5 rounded-full bg-purple-500 animate-bounce" style={{ animationDelay: "150ms" }} />
-                      <div className="h-1.5 w-1.5 rounded-full bg-purple-500 animate-bounce" style={{ animationDelay: "300ms" }} />
-                    </div>
-                  ) : null}
-
-                  {/* Done badge */}
-                  {msg.role === "assistant" && msg.status === "done" && msg.editsApplied && (
-                    <div className="mt-2 flex items-center gap-1.5 pt-2 border-t border-zinc-700/50">
-                      <svg className="h-3 w-3 text-green-400" viewBox="0 0 24 24" fill="currentColor">
-                        <path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z" />
-                      </svg>
-                      <span className="text-[10px] text-green-400">{msg.editsApplied} edit(s) applied &amp; compiled</span>
-                    </div>
-                  )}
-
-                  {/* Approval buttons */}
-                  {msg.role === "assistant" && msg.status === "pending_approval" && (
-                    <div className="mt-3 pt-2 border-t border-zinc-700/50">
-                      <p className="mb-2 text-[10px] text-zinc-500">{msg.pendingEdits?.length} edit(s) ready to apply</p>
+                  {msg.proposal && (
+                    <div className="mt-3 pt-2 border-t studio-border">
+                      <details open={msg.proposal.edits.length <= 3 ? true : undefined} className="text-xs">
+                        <summary className="mb-2 cursor-pointer select-none font-medium studio-ink">
+                          {msg.proposal.edits.length} {msg.proposal.edits.length === 1 ? "change" : "changes"} in {msg.proposal.filename}
+                        </summary>
+                      {msg.proposal.edits.map((edit, index) => (
+                        <div key={index} className="mb-2 space-y-1 whitespace-pre-wrap break-words">
+                          <del className="block rounded studio-diff-before p-2 studio-ink"><span className="sr-only">Before </span>{edit.find}</del>
+                          <ins className="block rounded studio-tint p-2 studio-ink no-underline"><span className="sr-only">After </span>{edit.replace || "Remove selected text"}</ins>
+                        </div>
+                      ))}
+                      </details>
+                      {msg.status === "compiling" && <p role="status" className="flex min-h-8 items-center gap-2 text-xs studio-muted"><Spinner color="studio-spinner" />Checking the PDF…</p>}
+                      {msg.status === "pending_approval" && (
+                      <>
+                      {msg.proposal.fileId !== fileId
+                        ? <p className="mb-2 studio-accent">Open {msg.proposal.filename} to apply this change.</p>
+                        : msg.proposal.source !== latexSource && <p className="mb-2 studio-accent">The file changed. Request a new rewrite.</p>}
                       <div className="flex items-center gap-2">
                         <button
                           onClick={() => handleApprove(i)}
-                          className="flex-1 rounded bg-green-600 px-2 py-1.5 text-[10px] font-medium text-white hover:bg-green-500 transition-colors"
+                          disabled={isCheckingEdit || isStreaming || msg.proposal.fileId !== fileId || msg.proposal.source !== latexSource}
+                          className="flex-1 rounded studio-action px-2 py-1.5 text-xs font-medium studio-action-label studio-action-hover disabled:opacity-50"
                         >
-                          Apply Changes
+                          Check &amp; apply
                         </button>
                         <button
                           onClick={() => handleDismiss(i)}
-                          className="flex-1 rounded bg-zinc-700 px-2 py-1.5 text-[10px] font-medium text-zinc-300 hover:bg-zinc-600 transition-colors"
+                          className="flex-1 rounded studio-tint px-2 py-1.5 text-[10px] font-medium studio-ink studio-soft-hover transition-colors"
                         >
                           Dismiss
                         </button>
                       </div>
+                      </>
+                      )}
                     </div>
                   )}
+                  {msg.applyError && <p role="alert" className="mt-2 whitespace-pre-wrap break-words text-xs studio-danger">{msg.applyError}</p>}
                 </div>
               </div>
-            ))}
-            <div ref={messagesEndRef} />
+              );
+            })}
           </div>
 
           {/* Error */}
-          {error && (
-            <div className="mx-3 mb-2 rounded-md border border-red-800 bg-red-900/20 px-3 py-1.5">
-              <p className="text-xs text-red-400">{error}</p>
+          {method === "api" && error && (
+            <div className="mx-3 mb-2 rounded-md border studio-border studio-tint px-3 py-1.5">
+              <p className="text-xs studio-danger">{error}</p>
             </div>
           )}
 
           {/* Input */}
-          <div className="border-t border-zinc-700 p-3">
+          {method === "api" ? <div className="border-t studio-border p-3">
             <div className="flex gap-2">
               <textarea
                 ref={inputRef}
@@ -591,14 +668,16 @@ export default function AiChatPanel({
                 onChange={(e) => setInput(e.target.value)}
                 onKeyDown={handleKeyDown}
                 placeholder="Ask AI to edit your resume..."
+                aria-label="Message"
                 rows={2}
-                className="flex-1 resize-none rounded-md border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-zinc-200 placeholder:text-zinc-600 focus:border-green-500 focus:outline-none"
+                className="min-w-0 flex-1 resize-none rounded-lg border studio-border studio-card-fill px-3 py-2 text-sm studio-ink studio-placeholder studio-focus focus:outline-none"
                 disabled={isStreaming}
               />
               {isStreaming ? (
                 <button
                   onClick={handleStop}
-                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-red-600 text-white hover:bg-red-500 transition-colors self-end"
+                  aria-label="Stop response"
+                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg studio-tint studio-action-label studio-soft-hover transition-colors self-end"
                 >
                   <svg className="h-3 w-3" viewBox="0 0 24 24" fill="currentColor">
                     <rect x="6" y="6" width="12" height="12" rx="1" />
@@ -606,9 +685,10 @@ export default function AiChatPanel({
                 </button>
               ) : (
                 <button
-                  onClick={handleSend}
-                  disabled={!input.trim()}
-                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-green-600 text-white hover:bg-green-500 disabled:opacity-30 transition-colors self-end"
+                  onClick={() => void handleSend()}
+                  aria-label="Send message"
+                  disabled={!canSend}
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md studio-action studio-action-label studio-action-hover disabled:opacity-30 transition-colors self-end"
                 >
                   <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2}>
                     <path d="M22 2L11 13M22 2l-7 20-4-9-9-4 20-7z" />
@@ -616,25 +696,51 @@ export default function AiChatPanel({
                 </button>
               )}
             </div>
-          </div>
+          </div> : (
+            <div className="max-h-[55%] space-y-3 overflow-y-auto border-t studio-border p-3 text-xs studio-ink">
+              {!validSelection && <p>In <strong>LaTeX source</strong>, select the text to rewrite and click <strong>Ask AI</strong>.</p>}
+              {validSelection && (
+                <>
+                  <label className="block">Request
+                    <input value={handoffFields.instruction ?? ""} onChange={event => updateHandoff({ instruction: event.target.value, manualPrompt: "", status: "" })}
+                      placeholder="Improve this bullet for clarity and impact"
+                      className="mt-1 w-full rounded border studio-border studio-card-fill p-2 studio-ink" />
+                  </label>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button onClick={() => void copySubscriptionPrompt()} className="rounded studio-tint px-2 py-1.5 studio-action-label studio-soft-hover">Copy prompt</button>
+                    <a href={preferences.subscription === "Claude" ? "https://claude.ai/new" : "https://chatgpt.com/"} target="_blank" rel="noreferrer" className="underline">Open {preferences.subscription}</a>
+                  </div>
+                  {handoffFields.status && <p role="status">{handoffFields.status}</p>}
+                  {handoffFields.manualPrompt && <textarea aria-label="Prompt to copy" readOnly value={handoffFields.manualPrompt} rows={4} className="w-full rounded border studio-border studio-card-fill p-2" />}
+                  <label className="block">Paste the rewrite
+                    <textarea value={replacement} onChange={event => updateHandoff({ replacement: event.target.value })} rows={3}
+                      className="mt-1 w-full rounded border studio-border studio-card-fill p-2 studio-ink" />
+                  </label>
+                  <button onClick={reviewReplacement} disabled={!replacement.trim()} className="rounded studio-action px-3 py-1.5 font-medium studio-action-label disabled:opacity-50">
+                    Review change
+                  </button>
+                </>
+              )}
+            </div>
+          )}
         </>
       ) : (
         <div className="flex-1 overflow-y-auto p-3 space-y-3">
           {/* Step 1: job description */}
           <div>
-            <label className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">1. Job description</label>
+            <label className="text-[10px] font-medium uppercase tracking-wider studio-muted">1. Job description</label>
             <textarea
               value={jobDescription}
               onChange={(e) => setJobDescription(e.target.value)}
               placeholder="Paste the job description here..."
               rows={6}
               disabled={isStreaming}
-              className="mt-1 w-full resize-y rounded-md border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-zinc-200 placeholder:text-zinc-600 focus:border-green-500 focus:outline-none disabled:opacity-60"
+              className="mt-1 w-full resize-y rounded-md border studio-border studio-card-fill px-3 py-2 text-xs studio-ink studio-placeholder studio-focus focus:outline-none disabled:opacity-60"
             />
             <button
               onClick={handleDraftBullets}
               disabled={!jobDescription.trim() || isStreaming}
-              className="mt-1.5 w-full rounded-md bg-green-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-green-500 disabled:opacity-50 transition-colors"
+              className="mt-1.5 w-full rounded-md studio-action px-3 py-1.5 text-xs font-semibold studio-action-label studio-action-hover disabled:opacity-50 transition-colors"
             >
               {tailorStage === "drafting" ? "Drafting..." : draftBullets ? "Redraft Tailored Points" : "Draft Tailored Points"}
             </button>
@@ -643,23 +749,23 @@ export default function AiChatPanel({
           {/* Step 2: review drafted bullets */}
           {(tailorStage !== "input" || draftBullets) && (
             <div>
-              <label className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">
+              <label className="text-[10px] font-medium uppercase tracking-wider studio-muted">
                 2. Review &amp; edit the drafted points
               </label>
               {tailorStage === "drafting" && (
-                <div className="mt-1 flex items-center gap-2"><Spinner color="border-t-blue-400" /><span className="text-[10px] text-blue-400">Drafting bullet points...</span></div>
+                <div className="mt-1 flex items-center gap-2"><Spinner color="studio-spinner" /><span className="text-[10px] studio-accent">Drafting bullet points...</span></div>
               )}
               <textarea
                 value={draftBullets}
                 onChange={(e) => setDraftBullets(e.target.value)}
                 rows={10}
                 disabled={isStreaming}
-                className="mt-1 w-full resize-y rounded-md border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs leading-relaxed text-zinc-200 focus:border-green-500 focus:outline-none disabled:opacity-60"
+                className="mt-1 w-full resize-y rounded-md border studio-border studio-card-fill px-3 py-2 text-xs leading-relaxed studio-ink studio-focus focus:outline-none disabled:opacity-60"
               />
               <button
                 onClick={handleGenerateTailored}
                 disabled={!draftBullets.trim() || isStreaming}
-                className="mt-1.5 w-full rounded-md bg-green-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-green-500 disabled:opacity-50 transition-colors"
+                className="mt-1.5 w-full rounded-md studio-action px-3 py-1.5 text-xs font-semibold studio-action-label studio-action-hover disabled:opacity-50 transition-colors"
               >
                 {tailorStage === "generating" ? "Generating..." : "Generate Tailored Resume"}
               </button>
@@ -668,28 +774,28 @@ export default function AiChatPanel({
 
           {/* Step 3: generating / proposal */}
           {tailorStage === "generating" && (
-            <div className="rounded-lg bg-zinc-800 px-3 py-2 text-xs text-zinc-300">
-              <div className="flex items-center gap-2"><Spinner color="border-t-green-400" /><span className="text-[10px] text-green-400">Writing the tailored resume...</span></div>
-              {tailorActivity && <p className="mt-1.5 text-[10px] text-zinc-500 break-words">{tailorActivity}</p>}
+            <div className="rounded-lg studio-card-fill px-3 py-2 text-xs studio-ink">
+              <div className="flex items-center gap-2"><Spinner color="studio-spinner" /><span className="text-[10px] studio-accent">Writing the tailored resume...</span></div>
+              {tailorActivity && <p className="mt-1.5 text-[10px] studio-muted break-words">{tailorActivity}</p>}
               {tailorSummary && <pre className="mt-1.5 whitespace-pre-wrap font-sans break-words">{tailorSummary}</pre>}
             </div>
           )}
 
           {tailorStage === "ready" && pendingTailorFile && (
-            <div className="rounded-lg bg-zinc-800 px-3 py-2 text-xs text-zinc-300">
-              <p className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">3. New file</p>
+            <div className="rounded-lg studio-card-fill px-3 py-2 text-xs studio-ink">
+              <p className="text-[10px] font-medium uppercase tracking-wider studio-muted">3. New file</p>
               <p className="mt-1 font-mono text-green-300">{pendingTailorFile.filename}</p>
               {tailorSummary && <pre className="mt-1.5 whitespace-pre-wrap font-sans break-words">{tailorSummary}</pre>}
-              <div className="mt-3 flex items-center gap-2 pt-2 border-t border-zinc-700/50">
+              <div className="mt-3 flex items-center gap-2 pt-2 border-t studio-border">
                 <button
                   onClick={handleCreateTailoredFile}
-                  className="flex-1 rounded bg-green-600 px-2 py-1.5 text-[10px] font-medium text-white hover:bg-green-500 transition-colors"
+                  className="flex-1 rounded studio-action px-2 py-1.5 text-[10px] font-medium studio-action-label studio-action-hover transition-colors"
                 >
                   Create File
                 </button>
                 <button
                   onClick={() => { setPendingTailorFile(null); setTailorStage("drafted"); }}
-                  className="flex-1 rounded bg-zinc-700 px-2 py-1.5 text-[10px] font-medium text-zinc-300 hover:bg-zinc-600 transition-colors"
+                  className="flex-1 rounded studio-tint px-2 py-1.5 text-[10px] font-medium studio-ink studio-soft-hover transition-colors"
                 >
                   Dismiss
                 </button>
@@ -698,29 +804,31 @@ export default function AiChatPanel({
           )}
 
           {tailorStage === "created" && pendingTailorFile && (
-            <div className="rounded-lg border border-green-700/40 bg-green-900/10 px-3 py-2 text-xs text-zinc-300">
-              <p className="text-green-400">Created {pendingTailorFile.filename} and opened it in the editor.</p>
-              <button onClick={handleResetTailor} className="mt-2 text-[10px] text-zinc-400 underline hover:text-zinc-200">
+            <div className="rounded-lg border border-green-700/40 bg-green-900/10 px-3 py-2 text-xs studio-ink">
+              <p className="studio-accent">Created {pendingTailorFile.filename} and opened it in the editor.</p>
+              <button onClick={handleResetTailor} className="mt-2 text-[10px] studio-muted underline hover:text-zinc-200">
                 Tailor for another job
               </button>
             </div>
           )}
 
           {tailorError && (
-            <div className="rounded-md border border-red-800 bg-red-900/20 px-3 py-1.5">
-              <p className="text-xs text-red-400">{tailorError}</p>
+            <div className="rounded-md border studio-border studio-tint px-3 py-1.5">
+              <p className="text-xs studio-danger">{tailorError}</p>
             </div>
           )}
 
           {isStreaming && (
             <button
               onClick={handleStop}
-              className="w-full rounded-md border border-red-800 px-3 py-1.5 text-xs text-red-400 hover:bg-red-900/20 transition-colors"
+              className="w-full rounded-md border studio-border px-3 py-1.5 text-xs studio-danger studio-soft-hover transition-colors"
             >
               Stop
             </button>
           )}
         </div>
+      )}
+      </>
       )}
     </div>
   );

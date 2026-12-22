@@ -3,20 +3,33 @@ export type ChatMode = "chat" | "tailor-draft" | "tailor-generate";
 export interface EditOperation {
   find: string;
   replace: string;
+  from?: number;
 }
 
-export function applyEdits(source: string, edits: EditOperation[]): { result: string; applied: number; failed: number } {
+export interface ResumeSelection {
+  from: number;
+  to: number;
+}
+
+export function applyEdits(source: string, edits: EditOperation[]): string | null {
   let result = source;
-  let applied = 0;
   for (const edit of edits) {
-    if (!result.includes(edit.find)) continue;
-    result = result.replace(edit.find, () => edit.replace);
-    applied++;
+    const from = edit.from ?? result.indexOf(edit.find);
+    if (!edit.find || !Number.isInteger(from) || from < 0 || !result.startsWith(edit.find, from)) return null;
+    if (edit.from === undefined && result.indexOf(edit.find, from + 1) !== -1) return null;
+    result = result.slice(0, from) + edit.replace + result.slice(from + edit.find.length);
   }
-  return { result, applied, failed: edits.length - applied };
+  return result;
 }
 
-export function buildChatSystemPrompt(currentLatex: string): string {
+export function buildChatSystemPrompt(currentLatex: string, selection?: ResumeSelection): string {
+  const editInstruction = selection
+    ? `For an edit request, call replace_selection once with valid LaTeX for only the selected text. Preserve any LaTeX commands in the selection.
+The selected text is:
+\`\`\`latex
+${currentLatex.slice(selection.from, selection.to)}
+\`\`\``
+    : "For an edit request, use patch_resume once per change. Choose the smallest unique find text. To insert content, match a nearby line and include that line in the replacement.";
   return `You are an expert LaTeX resume editor. The user has a LaTeX resume they want to modify.
 
 Here is their current resume LaTeX source:
@@ -26,12 +39,12 @@ ${currentLatex}
 \`\`\`
 
 How to work:
-1. When the user asks for changes, make them with the \`patch_resume\` tool — one call per change, with the smallest unique \`find\` text that locates it. Never paste the whole file.
-2. To add content, use a \`find\` on a nearby line and include that line in \`replace\` together with the new content.
-3. If a tool call fails, read the error, fix the input and call it again.
-4. After your edits, reply with a short, friendly summary of what you changed. The user reviews the staged edits before they are applied.
-5. If the user only asks a question, answer it without calling any tool.
-6. Keep the resume concise and professional (one page when possible) and keep every replacement valid, compilable LaTeX.`;
+- ${editInstruction}
+- If a tool call fails, fix the input and call it again.
+- Describe the main change in one or two sentences. Use "proposed" for edits awaiting review. The app reports when changes are applied.
+- If no changes could be staged, say so plainly and explain the next action in one sentence.
+- Answer questions without calling a tool.
+- Preserve the user's claims. Never invent skills, experience or metrics. Keep replacements concise and compilable.`;
 }
 
 export function buildTailorDraftSystemPrompt(currentLatex: string, jobDescription: string): string {

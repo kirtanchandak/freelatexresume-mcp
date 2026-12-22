@@ -1,5 +1,5 @@
 import type { AgentTool } from "@cline/shared";
-import type { EditOperation } from "@/lib/aiHelpers";
+import { applyEdits, type EditOperation, type ResumeSelection } from "@/lib/aiHelpers";
 
 export type { EditOperation };
 
@@ -43,9 +43,41 @@ export function buildPatchResumeTool(state: ResumeToolState): AgentTool<EditOper
       if (latex.indexOf(find, first + 1) !== -1) {
         throw new Error("`find` text appears more than once. Include more surrounding context so it is unique.");
       }
-      state.setLatex(latex.slice(0, first) + replace + latex.slice(first + find.length));
+      if (find === replace) throw new Error("The replacement is identical to the original.");
+      const result = applyEdits(latex, [{ find, replace }]);
+      if (result === null) throw new Error("The exact text could not be replaced.");
+      state.setLatex(result);
       state.recordEdit({ find, replace });
       return "Edit staged. The user will review all staged edits before they are applied.";
+    },
+  };
+}
+
+export function buildReplaceSelectionTool(
+  state: ResumeToolState,
+  selection: ResumeSelection
+): AgentTool<{ replacement: string }, string> {
+  const original = state.getLatex();
+  const find = original.slice(selection.from, selection.to);
+  let staged = false;
+  return {
+    name: "replace_selection",
+    description: "Stage a replacement for the user's selected text. The app already knows its exact location.",
+    inputSchema: {
+      type: "object",
+      properties: { replacement: { type: "string", description: "Valid LaTeX for only the selected text" } },
+      required: ["replacement"],
+    },
+    execute({ replacement }) {
+      if (staged) throw new Error("A replacement is already staged for this selection.");
+      if (typeof replacement !== "string" || replacement === find) throw new Error("Provide a changed replacement.");
+      const edit = { from: selection.from, find, replace: replacement };
+      const result = applyEdits(original, [edit]);
+      if (result === null) throw new Error("The selection could not be replaced.");
+      state.setLatex(result);
+      state.recordEdit(edit);
+      staged = true;
+      return "Replacement staged for user review.";
     },
   };
 }

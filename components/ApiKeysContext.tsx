@@ -2,6 +2,7 @@
 
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import type { User } from "@supabase/supabase-js";
+import { getProvider } from "@/lib/aiProviders";
 
 export interface SavedKey {
   id: string;
@@ -13,6 +14,13 @@ interface BrowserKey extends SavedKey {
   api_key: string;
 }
 
+interface AiPreferences {
+  method: "api" | "subscription" | "auto";
+  subscription: "ChatGPT" | "Claude";
+  provider: string;
+  models: Record<string, string>;
+}
+
 interface ApiKeysContextValue {
   savedKeys: SavedKey[];
   loaded: boolean;
@@ -22,12 +30,16 @@ interface ApiKeysContextValue {
   saveKey: (provider: string, apiKey: string, baseUrl: string | null) => Promise<void>;
   deleteKey: (provider: string) => Promise<void>;
   getBrowserKey: (provider: string) => BrowserKey | undefined;
-  settingsOpen: boolean;
+  preferences: AiPreferences;
+  setPreferences: (update: Partial<AiPreferences>) => void;
+  activeMethod: "api" | "subscription";
+  activeProvider: string;
+  activeModel: string;
   openSettings: () => void;
-  closeSettings: () => void;
 }
 
 const BROWSER_KEYS_STORAGE = "freelatex-api-keys";
+const defaultPreferences: AiPreferences = { method: "auto", subscription: "ChatGPT", provider: "", models: {} };
 
 function readBrowserKeys(): BrowserKey[] {
   try {
@@ -50,13 +62,34 @@ export function useApiKeys(): ApiKeysContextValue {
   return ctx;
 }
 
-export function ApiKeysProvider({ user, children }: { user: User | null; children: React.ReactNode }) {
+export function ApiKeysProvider({ user, children, openSettings }: { user: User | null; children: React.ReactNode; openSettings: () => void }) {
   const isFileSystem = process.env.NEXT_PUBLIC_STORAGE_MODE === "filesystem";
   const keysInBrowser = !isFileSystem && !user;
 
   const [savedKeys, setSavedKeys] = useState<SavedKey[]>([]);
   const [loaded, setLoaded] = useState(false);
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [preferences, setStoredPreferences] = useState(defaultPreferences);
+  const preferenceKey = `freelatex-ai-preferences:${user?.id ?? (isFileSystem ? "local" : "browser")}`;
+
+  useEffect(() => {
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (cancelled) return;
+      try {
+        const stored = JSON.parse(localStorage.getItem(preferenceKey) ?? "{}");
+        setStoredPreferences({ ...defaultPreferences, ...stored });
+      } catch {
+        setStoredPreferences(defaultPreferences);
+      }
+    });
+    return () => { cancelled = true; };
+  }, [preferenceKey]);
+
+  const setPreferences = useCallback((update: Partial<AiPreferences>) => {
+    const next = { ...preferences, ...update };
+    localStorage.setItem(preferenceKey, JSON.stringify(next));
+    setStoredPreferences(next);
+  }, [preferenceKey, preferences]);
 
   const fetchServerKeys = useCallback(
     (): Promise<SavedKey[]> => fetch("/api/keys").then((r) => r.json()).then((d) => d.keys ?? []),
@@ -98,11 +131,12 @@ export function ApiKeysProvider({ user, children }: { user: User | null; childre
       const keys = readBrowserKeys().filter((k) => k.provider !== provider);
       localStorage.setItem(BROWSER_KEYS_STORAGE, JSON.stringify(keys));
     } else {
-      await fetch("/api/keys", {
+      const response = await fetch("/api/keys", {
         method: "DELETE",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ provider }),
       });
+      if (!response.ok) throw new Error("Could not remove the provider.");
     }
     setSavedKeys((prev) => prev.filter((k) => k.provider !== provider));
   }, [keysInBrowser]);
@@ -112,15 +146,19 @@ export function ApiKeysProvider({ user, children }: { user: User | null; childre
     [keysInBrowser]
   );
 
-  const openSettings = useCallback(() => setSettingsOpen(true), []);
-  const closeSettings = useCallback(() => setSettingsOpen(false), []);
+  const activeProvider = savedKeys.some(key => key.provider === preferences.provider)
+    ? preferences.provider
+    : savedKeys[0]?.provider ?? "";
+  const activeModel = preferences.models[activeProvider] ?? getProvider(activeProvider)?.models[0] ?? "";
+  const activeMethod = preferences.method === "auto" ? (activeProvider ? "api" : "subscription") : preferences.method;
 
   const value = useMemo(
     () => ({
       savedKeys, loaded, keysInBrowser, isFileSystem, saveKey, deleteKey, getBrowserKey,
-      settingsOpen, openSettings, closeSettings,
+      preferences, setPreferences, activeMethod, activeProvider, activeModel, openSettings,
     }),
-    [savedKeys, loaded, keysInBrowser, isFileSystem, saveKey, deleteKey, getBrowserKey, settingsOpen, openSettings, closeSettings]
+    [savedKeys, loaded, keysInBrowser, isFileSystem, saveKey, deleteKey, getBrowserKey,
+      preferences, setPreferences, activeMethod, activeProvider, activeModel, openSettings]
   );
 
   return <ApiKeysContext.Provider value={value}>{children}</ApiKeysContext.Provider>;
