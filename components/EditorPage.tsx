@@ -5,6 +5,8 @@ import dynamic from "next/dynamic";
 import PdfPreview from "./PdfPreview";
 import AuthButton from "./AuthButton";
 import AiChatPanel from "./AiChatPanel";
+import { ApiKeysProvider } from "./ApiKeysContext";
+import SettingsModal from "./SettingsModal";
 import { createClient } from "@/lib/supabase/client";
 import { defaultLatexTemplate } from "@/lib/defaultTemplate";
 import type { User } from "@supabase/supabase-js";
@@ -75,6 +77,7 @@ export default function EditorPage() {
   // ── Auth listener ──────────────────────────────────────────────────────
   useEffect(() => {
     const supabase = supabaseRef.current;
+    if (!supabase) return;
     supabase.auth.getUser().then(({ data: { user: u } }) => setUser(u));
     const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
       setUser(session?.user ?? null);
@@ -87,6 +90,7 @@ export default function EditorPage() {
     const supabase = supabaseRef.current;
 
     async function loadFromSupabase() {
+      if (!supabase) return;
       const { data, error } = await supabase
         .from("resumes")
         .select("id, files")
@@ -178,6 +182,7 @@ export default function EditorPage() {
       } else if (user) {
         // Logged in: save to Supabase
         const supabase = supabaseRef.current;
+        if (!supabase) { setSaveState("unsaved"); return; }
         try {
           if (resumeId) {
             // Update existing resume
@@ -223,6 +228,18 @@ export default function EditorPage() {
     setFiles(prev => [...prev, newFile]);
     setActiveFileId(newId);
   }, [files.length]);
+
+  const createFile = useCallback((name: string, content: string) => {
+    const newId = Date.now().toString();
+    setFiles(prev => {
+      const taken = new Set(prev.map(f => f.name));
+      const base = name.replace(/\.tex$/, "");
+      let finalName = `${base}.tex`;
+      for (let n = 2; taken.has(finalName); n++) finalName = `${base}-${n}.tex`;
+      return [...prev, { id: newId, name: finalName, content }];
+    });
+    setActiveFileId(newId);
+  }, []);
 
   const removeFile = useCallback((e: React.MouseEvent, id: string) => {
     e.stopPropagation();
@@ -326,6 +343,7 @@ export default function EditorPage() {
   }, [activeFileId, latexSource, handleCompile]);
 
   return (
+    <ApiKeysProvider user={user}>
     <div className="flex h-screen flex-col bg-[#1a1a2e] text-zinc-100 overflow-hidden">
 
       {/* ── Top app bar ──────────────────────────────────────────────────── */}
@@ -508,12 +526,14 @@ export default function EditorPage() {
               latexSource={latexSource}
               onLatexChange={handleEditorChange}
               onCompile={handleCompile}
+              onCreateFile={createFile}
               onClose={() => setChatOpen(false)}
-              user={user}
             />
           </div>
         )}
       </div>
     </div>
+    <SettingsModal />
+    </ApiKeysProvider>
   );
 }

@@ -9,6 +9,9 @@
     "lint": "eslint"
   },
   "dependencies": {
+    "@cline/agents": "0.0.92",
+    "@cline/llms": "0.0.92",
+    "@cline/shared": "0.0.92",
     "@codemirror/lang-javascript": "^6.2.5",
     "@codemirror/language": "^6.12.4",
     "@codemirror/state": "^6.7.5",

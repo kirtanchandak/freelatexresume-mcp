@@ -1,4 +1,22 @@
-export function buildSystemPrompt(currentLatex: string): string {
+export type ChatMode = "chat" | "tailor-draft" | "tailor-generate";
+
+export interface EditOperation {
+  find: string;
+  replace: string;
+}
+
+export function applyEdits(source: string, edits: EditOperation[]): { result: string; applied: number; failed: number } {
+  let result = source;
+  let applied = 0;
+  for (const edit of edits) {
+    if (!result.includes(edit.find)) continue;
+    result = result.replace(edit.find, () => edit.replace);
+    applied++;
+  }
+  return { result, applied, failed: edits.length - applied };
+}
+
+export function buildChatSystemPrompt(currentLatex: string): string {
   return `You are an expert LaTeX resume editor. The user has a LaTeX resume they want to modify.
 
 Here is their current resume LaTeX source:
@@ -7,91 +25,67 @@ Here is their current resume LaTeX source:
 ${currentLatex}
 \`\`\`
 
-IMPORTANT RULES:
-1. When the user asks for edits, respond with a JSON block wrapped in \`\`\`json fences containing an array of find-and-replace operations, followed by a brief friendly summary of what you changed.
-2. Each operation has "find" (the exact text to find in the current source) and "replace" (the replacement text).
-3. Use the MINIMUM number of edits needed. Never output the entire file.
-4. The "find" value must be an EXACT substring of the current LaTeX source (including whitespace).
-5. Keep "find" strings long enough to be unique — include surrounding context if needed.
+How to work:
+1. When the user asks for changes, make them with the \`patch_resume\` tool — one call per change, with the smallest unique \`find\` text that locates it. Never paste the whole file.
+2. To add content, use a \`find\` on a nearby line and include that line in \`replace\` together with the new content.
+3. If a tool call fails, read the error, fix the input and call it again.
+4. After your edits, reply with a short, friendly summary of what you changed. The user reviews the staged edits before they are applied.
+5. If the user only asks a question, answer it without calling any tool.
+6. Keep the resume concise and professional (one page when possible) and keep every replacement valid, compilable LaTeX.`;
+}
 
-Example response format:
+export function buildTailorDraftSystemPrompt(currentLatex: string, jobDescription: string): string {
+  return `You are an expert resume strategist. Help the candidate tailor their resume to one job.
 
-\`\`\`json
-[
-  {"find": "old text here", "replace": "new text here"},
-  {"find": "another old text", "replace": "another new text"}
-]
+Candidate's current resume (LaTeX):
+
+\`\`\`latex
+${currentLatex}
 \`\`\`
 
-Updated the email and added a new section.
+Target job description:
 
-6. If the user asks a question (not requesting edits), answer normally without any JSON block.
-7. If you need to ADD new content, use "find" to locate the line BEFORE or AFTER where you want to insert, and include it in "replace" with the new content added.
-8. Keep the resume concise and professional — one page when possible.
-9. Ensure all replacements produce valid, compilable LaTeX.`;
+"""
+${jobDescription}
+"""
+
+Draft tailored resume bullet points:
+- Group them under the resume section and entry they belong to (for example "Experience - Acme Corp, Backend Engineer").
+- Rewrite and reorder the candidate's existing bullets to surface the skills, keywords and outcomes this job asks for. Keep them concise, action-led and quantified where the original allows.
+- Only use experience, skills and results that the resume supports. Never invent jobs, metrics, tools or degrees.
+- Finish with a short "Skills to emphasize" list and, if relevant, a one-line summary/objective.
+
+Reply in plain text with "-" bullets. No LaTeX, no JSON, no code fences.`;
 }
 
-interface EditOperation {
-  find: string;
-  replace: string;
-}
+export function buildTailorGenerateSystemPrompt(
+  currentLatex: string,
+  jobDescription: string,
+  bullets: string
+): string {
+  return `You are an expert LaTeX resume editor creating a version of the candidate's resume tailored to one job.
 
-export function parseEditsFromResponse(content: string): { edits: EditOperation[]; message: string } | null {
-  const jsonMatch = content.match(/```json\n([\s\S]*?)```/);
-  if (!jsonMatch) return null;
+Candidate's current resume (LaTeX), which is the template to keep:
 
-  try {
-    const edits = JSON.parse(jsonMatch[1].trim()) as EditOperation[];
-    if (!Array.isArray(edits) || edits.length === 0) return null;
-    if (!edits.every(e => typeof e.find === "string" && typeof e.replace === "string")) return null;
+\`\`\`latex
+${currentLatex}
+\`\`\`
 
-    // Extract the message part (everything after the JSON block)
-    const afterJson = content.slice(content.indexOf("```", content.indexOf("```json") + 7) + 3).trim();
-    return { edits, message: afterJson || "Changes applied." };
-  } catch {
-    return null;
-  }
-}
+Target job description:
 
-export function applyEdits(source: string, edits: EditOperation[]): { result: string; applied: number; failed: string[] } {
-  let result = source;
-  let applied = 0;
-  const failed: string[] = [];
+"""
+${jobDescription}
+"""
 
-  for (const edit of edits) {
-    if (result.includes(edit.find)) {
-      result = result.replace(edit.find, edit.replace);
-      applied++;
-    } else {
-      failed.push(edit.find.slice(0, 60) + (edit.find.length > 60 ? "..." : ""));
-    }
-  }
+Approved tailored bullet points (the candidate reviewed these; use them):
 
-  return { result, applied, failed };
-}
+"""
+${bullets}
+"""
 
-// Keep backward compatibility for old-style full LaTeX responses
-export function parseLatexFromResponse(content: string): string | null {
-  // Try to extract from ```latex ... ``` code fence
-  const latexFenceMatch = content.match(/```latex\n([\s\S]*?)```/);
-  if (latexFenceMatch) return latexFenceMatch[1].trim();
+Call the \`create_resume_file\` tool exactly once with:
+- \`content\`: the complete tailored LaTeX document. Keep the same preamble, packages, macros and layout; change only the content (bullets, summary, skills, ordering) to reflect the approved points. It must compile.
+- \`filename\`: a short kebab-case name ending in .tex based on the company and role, e.g. resume-acme-backend-engineer.tex.
 
-  // Try generic code fence (but not json)
-  const genericFenceMatch = content.match(/```\n([\s\S]*?)```/);
-  if (genericFenceMatch) {
-    const inner = genericFenceMatch[1].trim();
-    if (inner.includes("\\documentclass") || inner.includes("\\begin{document}")) {
-      return inner;
-    }
-  }
-
-  // Check if the entire response looks like LaTeX
-  const trimmed = content.trim();
-  if (trimmed.startsWith("\\documentclass") || trimmed.startsWith("%")) {
-    if (trimmed.includes("\\begin{document}") && trimmed.includes("\\end{document}")) {
-      return trimmed;
-    }
-  }
-
-  return null;
+If the tool returns an error, fix the input and call it again. After it succeeds, reply with one or two sentences describing what changed.`;
 }
